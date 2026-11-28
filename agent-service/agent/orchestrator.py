@@ -36,7 +36,10 @@ def process_student(
         task = create_task(
             db=db,
             workflow_id=UUID(student.workflow_id),
-            task_type=next_action
+            task_type=next_action,
+            input_data={
+                "student_id": student.student_id
+            }
         )
 
         return {

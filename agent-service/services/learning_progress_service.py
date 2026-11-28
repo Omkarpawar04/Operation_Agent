@@ -107,16 +107,18 @@ def get_student_learning_context(db: Session, student_id):
 
 
 
+
 def record_topic_completion(
     db: Session,
     student_id,
     batch_id,
     module_id,
-    event_id
+    event_id,
 ):
     """
     Record a completed topic for one student.
 
+    The caller controls the transaction.
     The database unique constraint prevents
     duplicate student-module completions.
     """
@@ -124,7 +126,7 @@ def record_topic_completion(
     existing = db.execute(
         select(StudentTopicCompletionDB).where(
             StudentTopicCompletionDB.student_id == student_id,
-            StudentTopicCompletionDB.module_id == module_id
+            StudentTopicCompletionDB.module_id == module_id,
         )
     ).scalar_one_or_none()
 
@@ -133,7 +135,7 @@ def record_topic_completion(
             "success": True,
             "message": "Topic already completed",
             "completion_id": str(existing.id),
-            "duplicate": True
+            "duplicate": True,
         }
 
     completion = StudentTopicCompletionDB(
@@ -142,24 +144,19 @@ def record_topic_completion(
         batch_id=batch_id,
         module_id=module_id,
         event_id=event_id,
-        completed_at=datetime.now(timezone.utc)
+        completed_at=datetime.now(timezone.utc),
     )
 
-    try:
-        db.add(completion)
-        db.commit()
-        db.refresh(completion)
+    db.add(completion)
+    db.flush()
 
-        return {
-            "success": True,
-            "message": "Topic completion recorded",
-            "completion_id": str(completion.id),
-            "duplicate": False
-        }
+    return {
+        "success": True,
+        "message": "Topic completion recorded",
+        "completion_id": str(completion.id),
+        "duplicate": False,
+    }
 
-    except Exception:
-        db.rollback()
-        raise
 
 def get_student_progress(db: Session, student_id, batch_id):
     """

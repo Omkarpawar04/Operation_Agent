@@ -17,3 +17,4 @@ class WorkflowStatus(str, Enum):
     WAITING = "waiting"
     COMPLETED = "completed"
     NEEDS_HUMAN = "needs_human"
+    PLACED = "placed"

@@ -1,14 +1,13 @@
+
 from database import SessionLocal
-from services.event_service import (
-    get_unprocessed_events,
-    process_batch_event
-)
+from services.event_service import get_unprocessed_events, process_batch_event
 
 
 def process_pending_events():
     db = SessionLocal()
 
     try:
+        # Atomically claim available events.
         events = get_unprocessed_events(db)
 
         for event in events:

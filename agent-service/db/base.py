@@ -32,7 +32,8 @@ def create_agent_tables(engine):
         AgentExecutionLog,
         AgentEventDB,
         StudentTopicCompletionDB,
-        LearningProgressThresholdDB
+        LearningProgressThresholdDB,
+        AgentTaskDependencyDB
     )
 
     Base.metadata.create_all(bind=engine)
