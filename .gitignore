@@ -1,0 +1,17 @@
+# secrets / local config
+.env
+*.env.local
+# python
+__pycache__/
+*.pyc
+.venv/
+**/.venv-local/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+# node
+node_modules/
+dist/
+# runtime data (uploaded resumes contain personal data)
+backend/data/
+*.log
