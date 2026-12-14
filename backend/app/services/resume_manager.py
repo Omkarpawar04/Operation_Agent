@@ -242,6 +242,105 @@ class ResumeManager:
 
         return self.update_resume(resume_id, data, row_version, version_kind="optimization")
 
+    def accept_optimization(
+        self,
+        resume_id: uuid.UUID,
+        *,
+        row_version: int,
+        accepted_sections: list[str],
+        optimized: ResumeData,
+    ) -> ResumeDetail:
+        from app.core.errors import ValidationFailed
+
+        allowed = {"summary", "skills", "experience", "projects"}
+        if not accepted_sections or set(accepted_sections) - allowed:
+            raise ValidationFailed("Select one or more valid sections to accept.")
+        resume = self._repo.get_for_update(resume_id)
+        if resume is None:
+            raise NotFound("Resume not found.")
+        if resume.row_version != row_version:
+            raise Conflict(
+                "This optimization is stale because the resume changed. Generate it again."
+            )
+        raw = self._repo.version_data(resume_id, resume.current_version_number)
+        if raw is None:
+            raise NotFound("Resume data not found.")
+        current = ResumeData.model_validate(raw)
+        proposed = ResumeData.model_validate(optimized.model_dump(mode="json"))
+        for name in (
+            "personal",
+            "education",
+            "certifications",
+            "additional_sections",
+            "unclassified",
+        ):
+            if getattr(current, name) != getattr(proposed, name):
+                raise ValidationFailed("The proposal changed a section that cannot be optimized.")
+        if sorted(s.casefold() for group in proposed.skills for s in group.skills) != sorted(
+            s.casefold() for group in current.skills for s in group.skills
+        ):
+            raise ValidationFailed("Optimization cannot add or remove candidate skills.")
+        if (proposed.summary or "") and not _preserves_verifiable_facts(
+            current.summary or "", proposed.summary or ""
+        ):
+            raise ValidationFailed("The proposed summary adds facts not present in the source.")
+        source_experience = {item.id: item for item in current.experience}
+        if {item.id for item in proposed.experience} != set(source_experience):
+            raise ValidationFailed("Optimization cannot add or remove experience entries.")
+        for item in proposed.experience:
+            source = source_experience[item.id]
+            if (item.title, item.company, item.location, item.dates) != (
+                source.title,
+                source.company,
+                source.location,
+                source.dates,
+            ):
+                raise ValidationFailed("Optimization cannot change experience facts.")
+            old_bullets = {bullet.id: bullet for bullet in source.bullets}
+            if {bullet.id for bullet in item.bullets} != set(old_bullets):
+                raise ValidationFailed("Optimization cannot add or remove experience bullets.")
+            if any(
+                not _preserves_verifiable_facts(old_bullets[bullet.id].text, bullet.text)
+                for bullet in item.bullets
+            ):
+                raise ValidationFailed("An experience rewrite adds unsupported facts.")
+        source_projects = {item.id: item for item in current.projects}
+        if {item.id for item in proposed.projects} != set(source_projects):
+            raise ValidationFailed("Optimization cannot add or remove projects.")
+        for project_entry in proposed.projects:
+            source_project = source_projects[project_entry.id]
+            if (
+                project_entry.name,
+                project_entry.technologies,
+                project_entry.dates,
+                project_entry.links,
+            ) != (
+                source_project.name,
+                source_project.technologies,
+                source_project.dates,
+                source_project.links,
+            ):
+                raise ValidationFailed("Optimization cannot change project facts or technologies.")
+            if (project_entry.description or "") and not _preserves_verifiable_facts(
+                source_project.description or "", project_entry.description or ""
+            ):
+                raise ValidationFailed("A project rewrite adds unsupported facts.")
+            old_bullets = {bullet.id: bullet for bullet in source_project.bullets}
+            if {bullet.id for bullet in project_entry.bullets} != set(old_bullets):
+                raise ValidationFailed("Optimization cannot add or remove project bullets.")
+            if any(
+                not _preserves_verifiable_facts(old_bullets[bullet.id].text, bullet.text)
+                for bullet in project_entry.bullets
+            ):
+                raise ValidationFailed("A project rewrite adds unsupported facts.")
+        for section in allowed:
+            if section not in accepted_sections:
+                setattr(proposed, section, getattr(current, section))
+        proposed.source, proposed.warnings = current.source, current.warnings
+        if proposed.model_dump(mode="json") == current.model_dump(mode="json"):
+            raise ValidationFailed("No reviewed changes were accepted.")
+        return self.update_resume(resume_id, proposed, row_version, version_kind="optimization")
+
     def list_versions(self, resume_id: uuid.UUID) -> list[VersionSummary]:
         self._require(resume_id)
         return [VersionSummary.model_validate(v) for v in self._repo.versions(resume_id)]

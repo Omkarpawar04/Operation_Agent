@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.resume import ResumeData
+
 
 class JobAnalysis(BaseModel):
     job_title: str | None = None
@@ -37,6 +39,32 @@ class JobDetail(BaseModel):
     analysis: JobAnalysis
     created_at: datetime
     updated_at: datetime
+
+
+class OptimizationRequest(BaseModel):
+    instructions: str = Field(min_length=10, max_length=5000)
+
+
+class OptimizationProposal(BaseModel):
+    resume_id: uuid.UUID
+    job_id: uuid.UUID
+    source_row_version: int
+    source_version_number: int
+    original: ResumeData
+    optimized: ResumeData
+    relevant_keywords: list[str]
+    unsupported_keywords: list[str]
+    changed_sections: list[str]
+    explanations: dict[str, str]
+    evidence: dict[str, list[str]]
+    compatibility_before: int
+    compatibility_after: int
+
+
+class OptimizationAccept(BaseModel):
+    row_version: int = Field(ge=1)
+    accepted_sections: list[str] = Field(min_length=1)
+    optimized: ResumeData
 
 
 class Optimization(BaseModel):

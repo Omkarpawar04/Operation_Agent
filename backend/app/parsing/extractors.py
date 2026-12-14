@@ -83,7 +83,7 @@ def _extract_docx(data: bytes) -> ExtractedDocument:
                 lines.append(text)
         elif child.tag == qn("w:tbl"):
             for row in Table(child, doc).rows:
-                seen: list[str] = []  
+                seen: list[str] = []
                 for cell in row.cells:
                     cell_text = cell.text.strip()
                     if cell_text and cell_text not in seen:  # merged cells repeat

@@ -19,10 +19,14 @@ from app.schemas.jobs import (
     JobDetail,
     JobUpdate,
     Optimization,
+    OptimizationAccept,
+    OptimizationProposal,
     OptimizationRecommendation,
+    OptimizationRequest,
     RecommendationApply,
 )
 from app.schemas.resume import ResumeData
+from app.services.optimization import generate_proposal
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 ProviderDep = Annotated[LLMProvider, Depends(get_llm_provider)]
@@ -167,6 +171,56 @@ def optimize(job_id: uuid.UUID, resume_id: uuid.UUID, session: SessionDep) -> Op
         keyword_coverage=coverage,
         recommendations=recommendations,
         score=round(100 * len(matches) / max(1, len(terms))),
+    )
+
+
+@router.post("/{job_id}/optimize/{resume_id}/generate", response_model=OptimizationProposal)
+def generate_optimization(
+    job_id: uuid.UUID,
+    resume_id: uuid.UUID,
+    payload: OptimizationRequest,
+    session: SessionDep,
+    provider: ProviderDep,
+) -> OptimizationProposal:
+    job, resume = session.get(JobDescription, job_id), session.get(Resume, resume_id)
+    if not job or not resume:
+        raise NotFound("Job description or resume not found.")
+    version = session.scalar(
+        select(ResumeVersion).where(
+            ResumeVersion.resume_id == resume_id,
+            ResumeVersion.version_number == resume.current_version_number,
+        )
+    )
+    if not version:
+        raise NotFound("Resume data not found.")
+    return generate_proposal(
+        provider=provider,
+        resume=ResumeData.model_validate(version.data),
+        resume_id=resume_id,
+        row_version=resume.row_version,
+        version_number=version.version_number,
+        job_id=job_id,
+        analysis=JobAnalysis.model_validate(job.analysis),
+        job_text=job.raw_text,
+        instructions=payload.instructions,
+    )
+
+
+@router.post("/{job_id}/optimize/{resume_id}/accept", response_model=ResumeDetail)
+def accept_optimization(
+    job_id: uuid.UUID,
+    resume_id: uuid.UUID,
+    payload: OptimizationAccept,
+    session: SessionDep,
+    manager: ReadManagerDep,
+) -> ResumeDetail:
+    if not session.get(JobDescription, job_id):
+        raise NotFound("Job description not found.")
+    return manager.accept_optimization(
+        resume_id,
+        row_version=payload.row_version,
+        accepted_sections=payload.accepted_sections,
+        optimized=payload.optimized,
     )
 
 

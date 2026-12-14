@@ -1,123 +1,89 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { z } from "zod";
-import { RecommendationReview } from "../components/resume/RecommendationReview";
-import { optimizationRecommendationSchema, ApiError, listResumes } from "../lib/api";
+import { ApiError, listResumes } from "../lib/api";
+import { resumeDataSchema } from "../lib/schemas";
 
-const jobSchema = z.object({
-  id: z.string(), title: z.string(), raw_text: z.string(), resume_id: z.string().nullable(),
-  analysis: z.object({
-    job_title: z.string().nullable(), company_name: z.string().nullable(),
-    required_skills: z.array(z.string()), preferred_skills: z.array(z.string()),
-    responsibilities: z.array(z.string()), qualifications: z.array(z.string()),
-    experience_expectations: z.array(z.string()), keywords: z.array(z.string()),
-  }), created_at: z.string(), updated_at: z.string(),
-});
+const analysisSchema = z.object({ job_title: z.string().nullable(), company_name: z.string().nullable(), required_skills: z.array(z.string()), preferred_skills: z.array(z.string()), responsibilities: z.array(z.string()), qualifications: z.array(z.string()), experience_expectations: z.array(z.string()), keywords: z.array(z.string()) });
+const jobSchema = z.object({ id: z.string(), title: z.string(), raw_text: z.string(), resume_id: z.string().nullable(), analysis: analysisSchema, created_at: z.string(), updated_at: z.string() });
+const proposalSchema = z.object({ resume_id: z.string(), job_id: z.string(), source_row_version: z.number(), source_version_number: z.number(), original: resumeDataSchema, optimized: resumeDataSchema, relevant_keywords: z.array(z.string()), unsupported_keywords: z.array(z.string()), changed_sections: z.array(z.string()), explanations: z.record(z.string(), z.string()), evidence: z.record(z.string(), z.array(z.string())), compatibility_before: z.number(), compatibility_after: z.number() });
 type Job = z.infer<typeof jobSchema>;
-const optSchema = z.object({
-  row_version: z.number(), matching_skills: z.array(z.string()), missing_skills: z.array(z.string()),
-  relevant_experience: z.array(z.string()), relevant_projects: z.array(z.string()),
-  keyword_coverage: z.array(z.string()), recommendations: z.array(optimizationRecommendationSchema), score: z.number(),
-});
+type Proposal = z.infer<typeof proposalSchema>;
+const examples = ["Emphasize my technical skills relevant to this role.", "Improve my project descriptions using relevant job-description terminology.", "Highlight backend development, APIs, databases, and software engineering experience.", "Make my professional summary more relevant to this position.", "Improve clarity, action verbs, and measurable impact without inventing achievements."];
+const sections = ["summary", "skills", "experience", "projects"] as const;
+
 async function request<T>(path: string, schema: z.ZodType<T>, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api/v1${path}`, init);
-  if (!response.ok) {
-    let message = `Request failed (${response.status})`;
-    try { message = (await response.json()).message || message; } catch { /* non JSON error */ }
-    throw new ApiError(message, response.status, "request_failed");
-  }
+  let response: Response;
+  try { response = await fetch(`/api/v1${path}`, init); } catch { throw new ApiError("Could not reach the server. Is the backend running?", 0, "network_error"); }
+  if (!response.ok) { let msg = `Request failed (${response.status})`; try { msg = (await response.json()).message || msg; } catch { /* no JSON */ } throw new ApiError(msg, response.status, "request_failed"); }
   return schema.parse(await response.json());
 }
+const json = (body: unknown): RequestInit => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
 export function JobsPage() {
   const qc = useQueryClient();
   const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => request("/jobs", z.array(jobSchema)) });
   const resumes = useQuery({ queryKey: ["resumes"], queryFn: listResumes });
-  const [text, setText] = useState("");
-  const [title, setTitle] = useState("Job description");
-  const [resumeId, setResumeId] = useState("");
-  const [selected, setSelected] = useState<Job | null>(null);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [result, setResult] = useState<z.infer<typeof optSchema> | null>(null);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-
-  async function analyze() {
-    setError(""); setNotice("");
-    try {
-      const job = await request(editingId ? `/jobs/${editingId}` : "/jobs", jobSchema, {
-        method: editingId ? "PUT" : "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title, raw_text: text, resume_id: resumeId || null }),
-      });
-      setSelected(job); setText(""); setEditingId(null);
-      await qc.invalidateQueries({ queryKey: ["jobs"] });
-    } catch (err) { setError(err instanceof Error ? err.message : "Analysis failed"); }
+  const [resumeId, setResumeId] = useState(""); const [jobId, setJobId] = useState("");
+  const [title, setTitle] = useState(""); const [text, setText] = useState(""); const [editingId, setEditingId] = useState("");
+  const [instructions, setInstructions] = useState(""); const [proposal, setProposal] = useState<Proposal | null>(null);
+  const [savedVersion, setSavedVersion] = useState<number | null>(null);
+  const [accepted, setAccepted] = useState<string[]>([]); const [error, setError] = useState(""); const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const selected = jobs.data?.find(j => j.id === jobId);
+  async function saveJob() {
+    setError(""); setBusy(true);
+    try { const job = await request(editingId ? `/jobs/${editingId}` : "/jobs", jobSchema, { method: editingId ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: title.trim() || "Job description", raw_text: text, resume_id: resumeId || null }) }); setJobId(job.id); setProposal(null); setEditingId(""); setTitle(""); setText(""); await qc.invalidateQueries({ queryKey: ["jobs"] }); }
+    catch (e) { setError(message(e)); } finally { setBusy(false); }
   }
-
-  async function optimize(job: Job) {
-    if (!resumeId) { setError("Select a resume to compare."); return; }
-    setError(""); setNotice("");
-    try { setResult(await request(`/jobs/${job.id}/optimize/${resumeId}`, optSchema, { method: "POST" })); }
-    catch (err) { setError(err instanceof Error ? err.message : "Comparison failed"); }
+  async function generate() {
+    if (!selected || !resumeId || instructions.trim().length < 10 || busy) return;
+    setError(""); setNotice(""); setBusy(true);
+    try { const p = await request(`/jobs/${selected.id}/optimize/${resumeId}/generate`, proposalSchema, json({ instructions: instructions.trim() })); setProposal(p); setAccepted(p.changed_sections); setSavedVersion(null); }
+    catch (e) { setError(message(e)); } finally { setBusy(false); }
   }
-
-  async function remove(job: Job) {
-    try {
-      const response = await fetch(`/api/v1/jobs/${job.id}`, { method: "DELETE" });
-      if (!response.ok) throw new Error(`Delete failed (${response.status})`);
-      if (selected?.id === job.id) { setSelected(null); setResult(null); }
-      await qc.invalidateQueries({ queryKey: ["jobs"] });
-    } catch (err) { setError(err instanceof Error ? err.message : "Delete failed"); }
+  async function saveAccepted(optimized?: Proposal["optimized"]) {
+    if (!proposal || !selected || !accepted.length || busy) return;
+    setBusy(true); setError("");
+    try { const saved = await request(`/jobs/${selected.id}/optimize/${resumeId}/accept`, z.object({ id: z.string(), current_version_number: z.number() }), json({ row_version: proposal.source_row_version, accepted_sections: accepted, optimized: optimized || proposal.optimized })); setNotice(`Accepted changes saved as resume version ${saved.current_version_number}.`); setSavedVersion(saved.current_version_number); setProposal(null); await qc.invalidateQueries({ queryKey: ["resumes"] }); await qc.invalidateQueries({ queryKey: ["resume", resumeId] }); await qc.invalidateQueries({ queryKey: ["versions", resumeId] }); }
+    catch (e) { setError(message(e)); } finally { setBusy(false); }
   }
+  async function deleteJob(id: string) { try { const r = await fetch(`/api/v1/jobs/${id}`, { method: "DELETE" }); if (!r.ok) throw new Error(`Could not delete (${r.status})`); if (jobId === id) { setJobId(""); setProposal(null); } await qc.invalidateQueries({ queryKey: ["jobs"] }); } catch (e) { setError(message(e)); } }
 
-  return <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
-    <section>
-      <h1 className="text-2xl font-semibold">Job description analyzer</h1>
-      <p className="mt-1 text-sm text-ink-soft">Extract requirements, then compare them with evidence in a saved resume.</p>
-      {error && <p role="alert" className="mt-3 text-sm text-danger">{error}</p>}
-      {notice && <p role="status" className="mt-3 text-sm">{notice}</p>}
-      <label className="mt-5 block text-sm">Title<input value={title} onChange={e => setTitle(e.target.value)} className="mt-1 w-full rounded border border-line p-2" maxLength={200} /></label>
-      <label className="mt-3 block text-sm">Job description<textarea value={text} onChange={e => setText(e.target.value)} rows={10} className="mt-1 w-full rounded border border-line p-3" minLength={50} maxLength={30000} placeholder="Paste the full job description" /></label>
-      <button onClick={analyze} disabled={text.trim().length < 50} className="mt-3 rounded bg-accent px-4 py-2 text-white disabled:opacity-50">{editingId ? "Save and reanalyze" : "Analyze and save"}</button>
-      {editingId && <button onClick={() => { setEditingId(null); setText(""); }} className="ml-2 rounded border border-line px-4 py-2">Cancel</button>}
-
-      <h2 className="mt-8 font-semibold">Saved descriptions</h2>
-      {jobs.isPending ? <p>Loading…</p> : jobs.error ? <p role="alert">{jobs.error.message}</p> : jobs.data?.length ? jobs.data.map(job => <article key={job.id} className="mt-3 rounded border border-line bg-surface p-4">
-        <button className="font-medium text-accent" onClick={() => { setSelected(job); setResult(null); if (job.resume_id) setResumeId(job.resume_id); }}>{job.analysis.job_title || job.title}{job.analysis.company_name ? ` · ${job.analysis.company_name}` : ""}</button>
-        <p className="mt-2 text-sm">Required: {job.analysis.required_skills.join(", ") || "Not specified"}</p>
-        <button className="mt-2 text-xs underline" onClick={() => { setEditingId(job.id); setTitle(job.title); setText(job.raw_text); setResumeId(job.resume_id || ""); }}>Edit</button>
-        <button className="ml-4 mt-2 text-xs text-danger underline" onClick={() => remove(job)}>Delete</button>
-      </article>) : <p className="mt-2 text-sm text-ink-soft">No saved job descriptions yet.</p>}
+  return <div className="mx-auto max-w-6xl">
+    <div className="mb-7 border-b border-line pb-6"><p className="text-xs font-semibold uppercase tracking-[.16em] text-accent">Resume workspace</p><h1 className="mt-2 text-3xl font-semibold tracking-tight">AI Resume Optimizer</h1><p className="mt-2 max-w-2xl text-ink-soft">Tailor your resume to a job description while keeping your experience authentic.</p></div>
+    {error && <p role="alert" className="mb-4 rounded-md border border-danger bg-danger-soft p-3 text-sm text-danger">{error}</p>}{notice && <p role="status" className="mb-4 rounded-md border border-line bg-surface p-3 text-sm">{notice}</p>}
+    <section className="rounded-xl border border-line bg-surface p-5 shadow-sm"><div className="grid gap-5 md:grid-cols-2">
+      <label className="text-sm font-medium">Saved resume<select value={resumeId} onChange={e => { setResumeId(e.target.value); setProposal(null); }} className="mt-2 w-full rounded-md border border-line bg-white p-3"><option value="">Choose a resume</option>{resumes.data?.map(r => <option key={r.id} value={r.id}>{r.title} · v{r.current_version_number}</option>)}</select></label>
+      <label className="text-sm font-medium">Saved job description<select value={jobId} onChange={e => { setJobId(e.target.value); setProposal(null); }} className="mt-2 w-full rounded-md border border-line bg-white p-3"><option value="">Choose a job description</option>{jobs.data?.map(j => <option key={j.id} value={j.id}>{j.analysis.job_title || j.title}{j.analysis.company_name ? ` · ${j.analysis.company_name}` : ""}</option>)}</select></label>
+    </div>
+    <details className="mt-5 rounded-lg border border-line"><summary className="cursor-pointer px-4 py-3 text-sm font-semibold">{editingId ? "Edit job description" : "Add a new job description"}</summary><div className="grid gap-3 border-t border-line p-4"><input aria-label="Job title" value={title} onChange={e => setTitle(e.target.value)} placeholder="Job title or description name" className="rounded-md border border-line p-3"/><textarea aria-label="Job description text" value={text} onChange={e => setText(e.target.value)} rows={6} maxLength={30000} placeholder="Paste the full job description (at least 50 characters)" className="rounded-md border border-line p-3"/><div><button onClick={saveJob} disabled={busy || text.trim().length < 50} className="rounded-md bg-accent px-4 py-2 text-sm font-semibold text-white hover:opacity-90 disabled:opacity-50">{busy ? "Analyzing…" : editingId ? "Save and analyze" : "Analyze and save"}</button>{editingId && <button onClick={() => { setEditingId(""); setText(""); setTitle(""); }} className="ml-3 rounded-md px-4 py-2 text-sm">Cancel</button>}</div></div></details>
+    {selected && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-canvas p-4"><div><h2 className="font-semibold">{selected.analysis.job_title || selected.title}{selected.analysis.company_name ? ` · ${selected.analysis.company_name}` : ""}</h2><p className="mt-1 text-xs text-ink-soft">{selected.raw_text.length.toLocaleString()} characters · analyzed job profile</p></div><div className="flex gap-3"><button onClick={() => { setEditingId(selected.id); setTitle(selected.title); setText(selected.raw_text); }} className="text-sm text-accent underline">Edit</button><button onClick={() => deleteJob(selected.id)} className="text-sm text-danger underline">Delete</button></div></div>}
     </section>
-
-    <aside className="h-fit rounded-lg border border-line bg-surface p-4">
-      <label className="block text-sm">Compare with resume<select className="mt-1 w-full rounded border border-line p-2" value={resumeId} onChange={e => setResumeId(e.target.value)}><option value="">Choose a resume</option>{resumes.data?.map(r => <option value={r.id} key={r.id}>{r.title}</option>)}</select></label>
-      {selected && <>
-        <h2 className="mt-5 font-semibold">{selected.analysis.job_title || selected.title}</h2>
-        {selected.analysis.company_name && <p className="text-sm">{selected.analysis.company_name}</p>}
-        <AnalysisList title="Required skills" items={selected.analysis.required_skills} />
-        <AnalysisList title="Preferred skills" items={selected.analysis.preferred_skills} />
-        <AnalysisList title="Responsibilities" items={selected.analysis.responsibilities} />
-        <AnalysisList title="Qualifications" items={selected.analysis.qualifications} />
-        <AnalysisList title="Experience expectations" items={selected.analysis.experience_expectations} />
-        <AnalysisList title="Keywords" items={selected.analysis.keywords} />
-        <button onClick={() => optimize(selected)} className="mt-4 rounded bg-accent px-3 py-2 text-white">Compare resume</button>
-      </>}
-      {result && <div className="mt-4 border-t border-line pt-4">
-        <h3 className="font-semibold">Compatibility estimate: {result.score}%</h3>
-        <p className="mt-1 text-xs text-ink-soft">Share of extracted required, preferred and keyword terms found in resume text. This does not verify proficiency or predict hiring outcomes.</p>
-        <AnalysisList title="Matched terms" items={result.matching_skills} />
-        <AnalysisList title="Not demonstrated in text" items={result.missing_skills} />
-        <AnalysisList title="Relevant experience" items={result.relevant_experience} />
-        <AnalysisList title="Relevant projects" items={result.relevant_projects} />
-        <h3 className="mt-4 font-semibold">Review recommendations</h3>
-        <p className="text-xs text-ink-soft">Only existing resume evidence is offered for rewriting. Each accepted item creates a new version; after accepting one, compare again before reviewing the remaining items.</p>
-        {result.recommendations.length ? result.recommendations.map(rec => <RecommendationReview key={rec.id} jobId={selected!.id} resumeId={resumeId} rowVersion={result.row_version} recommendation={rec} onAccepted={() => { setResult(null); setNotice("Recommendation saved as a new version. Run the comparison again to refresh the remaining recommendations."); void qc.invalidateQueries({ queryKey: ["resume", resumeId] }); void qc.invalidateQueries({ queryKey: ["versions", resumeId] }); }} />) : <p className="mt-2 text-sm text-ink-soft">No matching resume text is available to propose a grounded rewrite.</p>}
-      </div>}
-    </aside>
+    {selected && <><Requirements job={selected}/><section className="mt-6 rounded-xl border-2 border-accent/25 bg-surface p-5 shadow-sm"><div className="flex items-start gap-3"><span className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent-soft font-semibold text-accent">✦</span><div><h2 className="text-lg font-semibold">How would you like to optimize your resume?</h2><p className="mt-1 text-sm text-ink-soft">Your instructions guide the rewrite. The source resume remains unchanged until you accept a version.</p></div></div><textarea aria-label="How would you like to optimize your resume?" value={instructions} onChange={e => setInstructions(e.target.value)} rows={5} maxLength={5000} placeholder="Emphasize my backend development experience, highlight my Python and Java projects, incorporate relevant technical keywords from the job description naturally, improve the impact of my project descriptions, and make the resume more suitable for this position." className="mt-4 w-full resize-y rounded-lg border border-line p-4 leading-relaxed focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"/><p className="mt-3 text-xs font-semibold text-ink-soft">Try an instruction</p><div className="mt-2 flex flex-wrap gap-2">{examples.map(x => <button key={x} onClick={() => setInstructions(x)} className="rounded-full border border-line px-3 py-1.5 text-left text-xs text-ink-soft transition hover:border-accent hover:text-accent">{x}</button>)}</div><button onClick={generate} disabled={!resumeId || instructions.trim().length < 10 || busy} className="mt-5 rounded-md bg-accent px-5 py-3 text-sm font-semibold text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Generating grounded proposal…" : "Generate Optimized Resume"}</button>{busy && <p role="status" className="ml-3 inline text-sm text-ink-soft">Reviewing resume evidence and job requirements. This may take a moment.</p>}</section></>}
+    {proposal && <Review proposal={proposal} accepted={accepted} setAccepted={setAccepted} onSave={saveAccepted} busy={busy} onRegenerate={generate}/>}
+    {savedVersion !== null && <div className="mt-4 flex flex-wrap gap-4 rounded-lg border border-line bg-surface p-4 text-sm"><span className="font-medium">Saved version {savedVersion}</span><a className="text-accent underline" href={`/api/v1/resumes/${resumeId}/export?format=pdf&version=${savedVersion}`}>Download PDF</a><a className="text-accent underline" href={`/api/v1/resumes/${resumeId}/export?format=docx&version=${savedVersion}`}>Download DOCX</a></div>}
+    {!selected && <p className="mt-8 rounded-lg border border-dashed border-line p-8 text-center text-sm text-ink-soft">Choose a saved job description or add one above to begin.</p>}
   </div>;
 }
 
-function AnalysisList({ title, items }: { title: string; items: string[] }) {
-  return <div className="mt-3"><h3 className="text-sm font-semibold">{title}</h3>{items.length ? <ul className="mt-1 list-disc pl-5 text-sm">{items.map((item, i) => <li key={`${item}-${i}`}>{item}</li>)}</ul> : <p className="text-xs text-ink-soft">Not found</p>}</div>;
+function Requirements({ job }: { job: Job }) { const a = job.analysis; return <section className="mt-6"><div className="mb-3"><h2 className="text-lg font-semibold">Job requirements</h2><p className="text-sm text-ink-soft">A concise profile used to guide the optimization.</p></div><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{[["Required skills", a.required_skills], ["Preferred skills", a.preferred_skills], ["Important keywords", a.keywords], ["Responsibilities", a.responsibilities], ["Qualifications", a.qualifications], ["Experience expectations", a.experience_expectations]].map(([label, items]) => <details key={label as string} className="rounded-lg border border-line bg-surface p-4" open={(items as string[]).length > 0}><summary className="cursor-pointer text-sm font-semibold">{label as string}<span className="ml-2 text-xs font-normal text-ink-soft">{(items as string[]).length}</span></summary>{(items as string[]).length ? <ul className="mt-3 space-y-1.5 text-sm text-ink-soft">{(items as string[]).slice(0, 8).map((x,i) => <li key={i}>· {x}</li>)}</ul> : <p className="mt-2 text-xs text-ink-soft">No details extracted</p>}</details>)}</div></section>; }
+function Review({ proposal: p, accepted, setAccepted, onSave, busy, onRegenerate }: { proposal: Proposal; accepted: string[]; setAccepted: (x: string[]) => void; onSave: (data: Proposal["optimized"]) => void; busy: boolean; onRegenerate: () => void }) {
+  const [edited, setEdited] = useState<Proposal["optimized"]>(p.optimized);
+  const [editError, setEditError] = useState("");
+  function editSection(section: typeof sections[number], value: string) { try { const v = JSON.parse(value); setEdited({ ...edited, [section]: v }); setEditError(""); } catch { setEditError(`Fix the proposed ${section} JSON before saving.`); } }
+  const currentPreview = { ...p, optimized: edited };
+  return <section className="mt-8" aria-label="Optimization review"><div className="flex flex-wrap items-end justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-wider text-accent">Review workspace · source v{p.source_version_number}</p><h2 className="mt-1 text-2xl font-semibold">Your optimization proposal</h2></div><div className="flex gap-2"><button onClick={() => setAccepted([...p.changed_sections])} className="rounded border border-line px-3 py-2 text-sm">Accept all</button><button onClick={() => setAccepted([])} className="rounded border border-line px-3 py-2 text-sm">Reject all</button><button onClick={onRegenerate} disabled={busy} className="rounded border border-line px-3 py-2 text-sm disabled:opacity-50">Regenerate</button></div></div>
+    <div className="mt-4 grid gap-3 sm:grid-cols-2"><div className="rounded-lg border border-line bg-surface p-4"><p className="text-xs text-ink-soft">Original compatibility · lexical estimate</p><p className="mt-1 text-2xl font-semibold">{p.compatibility_before}%</p></div><div className="rounded-lg border border-accent/30 bg-accent-soft/40 p-4"><p className="text-xs text-ink-soft">After optimization · lexical estimate</p><p className="mt-1 text-2xl font-semibold">{p.compatibility_after}%</p></div></div><p className="mt-2 text-xs text-ink-soft">Text matching only; this is not a measure of proficiency or hiring probability. Unsupported requirements are never counted as matches.</p>
+    <div className="mt-4 grid gap-4 md:grid-cols-2">{sections.map(section => <SectionReview key={section} name={section} original={p.original} optimized={currentPreview.optimized} changed={p.changed_sections.includes(section)} selected={accepted.includes(section)} toggle={() => setAccepted(accepted.includes(section) ? accepted.filter(x => x !== section) : [...accepted, section])} edit={editSection}/>)}</div>
+    {editError && <p role="alert" className="mt-3 text-sm text-danger">{editError}</p>}
+    <div className="mt-4 grid gap-4 md:grid-cols-2"><KeywordPanel title="Relevant terms in your resume" items={p.relevant_keywords}/><KeywordPanel title="Skills to develop or demonstrate" items={p.unsupported_keywords}/></div>
+    <div className="mt-4 rounded-lg border border-line bg-surface p-4"><h3 className="font-semibold">Change summary</h3><p className="mt-1 text-sm text-ink-soft">{p.changed_sections.length} sections changed · {p.changed_sections.length} awaiting review</p>{p.changed_sections.map(s => <p key={s} className="mt-2 text-sm"><b className="capitalize">{s}:</b> {p.explanations[s] || "Rewritten using the supplied instructions and resume evidence."}<span className="block text-xs text-ink-soft">Evidence: {(p.evidence[s] || []).join(" · ") || "Existing resume content"}</span></p>)}</div>
+    <div className="mt-5 flex flex-wrap items-center gap-3"><button onClick={() => onSave(edited)} disabled={!accepted.length || busy || Boolean(editError)} className="rounded-md bg-accent px-5 py-3 text-sm font-semibold text-white disabled:opacity-50">{busy ? "Saving version…" : `Save ${accepted.length} accepted section${accepted.length === 1 ? "" : "s"} as new version`}</button></div>
+  </section>;
 }
+function SectionReview({ name, original, optimized, changed, selected, toggle, edit }: { name: typeof sections[number]; original: Proposal["original"]; optimized: Proposal["optimized"]; changed: boolean; selected: boolean; toggle: () => void; edit: (s: typeof sections[number], v: string) => void }) {
+  const orig = original[name]; const opt = optimized[name]; return <article className={`rounded-xl border bg-surface p-4 ${changed ? "border-accent/40" : "border-line"}`}><div className="flex items-center justify-between"><h3 className="font-semibold capitalize">{name}</h3>{changed && <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={selected} onChange={toggle}/>{selected ? "Accept" : "Rejected"}</label>}</div><div className="mt-3 grid gap-3"><div><p className="mb-1 text-xs font-semibold uppercase tracking-wide text-ink-soft">Original</p><pre className="whitespace-pre-wrap rounded bg-canvas p-3 font-sans text-sm">{JSON.stringify(orig, null, 2)}</pre></div><div><p className="mb-1 text-xs font-semibold uppercase tracking-wide text-accent">Proposed · editable JSON</p><textarea aria-label={`Edit proposed ${name}`} defaultValue={JSON.stringify(opt, null, 2)} onChange={e => edit(name, e.target.value)} rows={Math.min(12, Math.max(5, JSON.stringify(opt).split("\n").length))} className="w-full rounded bg-accent-soft/40 p-3 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-accent/30"/></div></div></article>;
+}
+function KeywordPanel({ title, items }: { title: string; items: string[] }) { return <div className="rounded-lg border border-line bg-surface p-4"><h3 className="font-semibold">{title}</h3>{items.length ? <div className="mt-3 flex flex-wrap gap-2">{items.map((x,i) => <span key={i} className="rounded-full bg-canvas px-3 py-1 text-xs">{x}</span>)}</div> : <p className="mt-2 text-sm text-ink-soft">None identified</p>}</div>; }
+function message(e: unknown) { return e instanceof Error ? e.message : "Something went wrong."; }
